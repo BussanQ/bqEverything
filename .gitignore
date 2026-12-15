@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+.DS_Store
+*.emidx
+excluded-directories.json
+__pycache__/

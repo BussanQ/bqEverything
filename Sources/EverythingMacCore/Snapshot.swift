@@ -1,0 +1,196 @@
+import Foundation
+import Compression
+import Darwin
+
+enum SnapshotError: LocalizedError {
+    case corrupt
+    var errorDescription: String? { "Invalid or incompatible EMIDX snapshot." }
+}
+
+enum Snapshot {
+    private static let signature = Array("EMIDX".utf8) + [1]
+    private static let headerSize = 15
+    private static let maximumBytes = 8 * 1024 * 1024 * 1024
+
+    private static func put(_ number: UInt64, into data: inout [UInt8]) {
+        var n = number
+        while n >= 128 {
+            data.append(UInt8(truncatingIfNeeded: n) | 128)
+            n >>= 7
+        }
+        data.append(UInt8(n))
+    }
+
+    static func encode(_ table: PackedTable) throws -> Data {
+        var payload: [UInt8] = []
+        payload.reserveCapacity(table.bytes.count / 3)
+        put(UInt64(table.count), into: &payload)
+        for i in 0..<table.count {
+            if i & 4095 == 0 { try Task.checkCancellation() }
+            let start = table.offsets[i], end = table.offsets[i + 1]
+            var prefix = 0
+            if i > 0 {
+                let old = table.offsets[i - 1]
+                while old + prefix < start && start + prefix < end &&
+                    table.bytes[old + prefix] == table.bytes[start + prefix] { prefix += 1 }
+            }
+            put(UInt64(prefix), into: &payload)
+            put(UInt64(end - start - prefix), into: &payload)
+            payload.append(contentsOf: table.bytes[(start + prefix)..<end])
+        }
+        for first in stride(from: 0, to: table.count, by: 8) {
+            var bits: UInt8 = 0
+            for i in first..<min(first + 8, table.count) where table.directories[i] {
+                bits |= 1 << (i - first)
+            }
+            payload.append(bits)
+        }
+        for size in table.sizes { put(size < 0 ? 0 : UInt64(size) + 1, into: &payload) }
+        for date in table.modified {
+            let ms = (date * 1000).rounded()
+            put(ms >= 0 && ms < Double(Int64.max) ? UInt64(ms) + 1 : 0, into: &payload)
+        }
+        try Task.checkCancellation()
+        var compressed = [UInt8](repeating: 0, count: payload.count)
+        let written = compressed.withUnsafeMutableBufferPointer { output in
+            payload.withUnsafeBufferPointer { input in
+                compression_encode_buffer(output.baseAddress!, output.count, input.baseAddress!,
+                                          input.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        let compressedOK = written > 0 && written < payload.count
+        var data = Data(signature)
+        data.append(compressedOK ? 1 : 0)
+        var size = UInt64(payload.count).littleEndian
+        withUnsafeBytes(of: &size) { data.append(contentsOf: $0) }
+        if compressedOK { data.append(contentsOf: compressed.prefix(written)) }
+        else { data.append(contentsOf: payload) }
+        return data
+    }
+
+    static func write(_ table: PackedTable, to url: URL) throws {
+        try write(encode(table), to: url)
+    }
+
+    static func write(_ bytes: Data, to url: URL) throws {
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: url, options: .atomic)
+    }
+
+    // Stream into fixed-size chunks. A forged uncompressed length cannot force a large allocation.
+    private static func decompress(_ input: Bytes, size: Int) throws -> [UInt8] {
+        var output = [UInt8]()
+        var block = [UInt8](repeating: 0, count: 256 * 1024)
+        try block.withUnsafeMutableBufferPointer { buffer in
+            var stream = compression_stream(dst_ptr: buffer.baseAddress!, dst_size: 0,
+                                            src_ptr: input.baseAddress!, src_size: 0, state: nil)
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE)
+                    != COMPRESSION_STATUS_ERROR else { throw SnapshotError.corrupt }
+            defer { compression_stream_destroy(&stream) }
+            stream.src_ptr = input.baseAddress!
+            stream.src_size = input.count
+            while true {
+                try Task.checkCancellation()
+                stream.dst_ptr = buffer.baseAddress!
+                stream.dst_size = buffer.count
+                let before = stream.src_size
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let written = buffer.count - stream.dst_size
+                guard status != COMPRESSION_STATUS_ERROR, written <= size - output.count else {
+                    throw SnapshotError.corrupt
+                }
+                output.append(contentsOf: buffer.prefix(written))
+                if status == COMPRESSION_STATUS_END { break }
+                if written == 0 && before == stream.src_size { throw SnapshotError.corrupt }
+            }
+            guard stream.src_size == 0, output.count == size else { throw SnapshotError.corrupt }
+        }
+        return output
+    }
+
+    static func decode(_ data: Data) throws -> PackedTable {
+        try data.withUnsafeBytes { raw in
+            let input = raw.bindMemory(to: UInt8.self)
+            guard input.count > headerSize, input.starts(with: signature), input[6] <= 1 else {
+                throw SnapshotError.corrupt
+            }
+            let length = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 7, as: UInt64.self))
+            guard length > 0, length <= maximumBytes else { throw SnapshotError.corrupt }
+            let body = Bytes(rebasing: input[headerSize...])
+            if input[6] == 1 {
+                let uncompressed = try decompress(body, size: Int(length))
+                return try uncompressed.withUnsafeBufferPointer { try readTable($0) }
+            }
+            guard body.count == length else { throw SnapshotError.corrupt }
+            return try readTable(body)
+        }
+    }
+
+    private struct Reader {
+        let bytes: Bytes
+        var position = 0
+        mutating func next() throws -> UInt64 {
+            var result: UInt64 = 0
+            for shift in stride(from: 0, through: 63, by: 7) {
+                guard position < bytes.count else { throw SnapshotError.corrupt }
+                let byte = bytes[position]
+                position += 1
+                if shift == 63 && byte > 1 { throw SnapshotError.corrupt }
+                result |= UInt64(byte & 127) << shift
+                if byte < 128 { return result }
+            }
+            throw SnapshotError.corrupt
+        }
+    }
+
+    private static func readTable(_ bytes: Bytes) throws -> PackedTable {
+        var reader = Reader(bytes: bytes)
+        let count = try reader.next()
+        guard count <= bytes.count / 5 else { throw SnapshotError.corrupt }
+        let rows = Int(count)
+        var table = PackedTable()
+        table.reserve(min(rows, 1_000_000), bytes: min(bytes.count, 32 * 1024 * 1024))
+        for i in 0..<rows {
+            if i & 4095 == 0 { try Task.checkCancellation() }
+            let common = try reader.next(), suffix = try reader.next()
+            let oldStart = i > 0 ? table.offsets[i - 1] : 0
+            guard common <= table.bytes.count - oldStart, suffix > 0,
+                  suffix <= bytes.count - reader.position,
+                  common + suffix <= UInt64(PATH_MAX),
+                  table.bytes.count + Int(common + suffix) <= maximumBytes else {
+                throw SnapshotError.corrupt
+            }
+            for j in 0..<Int(common) { table.bytes.append(table.bytes[oldStart + j]) }
+            let end = reader.position + Int(suffix)
+            table.bytes.append(contentsOf: bytes[reader.position..<end])
+            table.offsets.append(table.bytes.count)
+            reader.position = end
+            let path = table.path(i)
+            guard path.first == 47, !path.contains(0), String(bytes: path, encoding: .utf8) != nil,
+                  i == 0 || table.path(i - 1).lexicographicallyPrecedes(path) else {
+                throw SnapshotError.corrupt
+            }
+        }
+        let bitmap = (rows + 7) / 8
+        guard bytes.count - reader.position >= bitmap + rows * 2 else { throw SnapshotError.corrupt }
+        for i in 0..<rows {
+            table.directories.append(bytes[reader.position + i / 8] & (1 << (i % 8)) != 0)
+        }
+        reader.position += bitmap
+        for i in 0..<rows {
+            let size = try reader.next()
+            guard size <= UInt64(Int64.max) + 1 else { throw SnapshotError.corrupt }
+            table.sizes.append(size == 0 || table.directories[i] ? -1 : Int64(size - 1))
+        }
+        for i in 0..<rows {
+            if i & 4095 == 0 { try Task.checkCancellation() }
+            let time = try reader.next()
+            guard time <= UInt64(Int64.max) + 1 else { throw SnapshotError.corrupt }
+            table.modified.append(time == 0 ? .nan : Double(time - 1) / 1000)
+        }
+        guard reader.position == bytes.count else { throw SnapshotError.corrupt }
+        return table
+    }
+}
