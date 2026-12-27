@@ -8,12 +8,24 @@ final class SearchViewModel: ObservableObject {
     enum Hint { case none, short, conflict }
     static let limit = 100
 
-    @Published var text = "" { didSet { search(debounce: true) } }
+    @Published private(set) var hasText = false
+    var text = "" {
+        didSet {
+            guard text != oldValue else { return }
+            if text.isEmpty != oldValue.isEmpty { hasText = !text.isEmpty }
+            search(debounce: true)
+        }
+    }
     @Published var filters = SearchFilters() { didSet { search(debounce: true) } }
-    @Published var selection = Set<String>()
-    @Published var order = [KeyPathComparator<SearchResult>]()
+    let list = ResultList()
     @Published var needsAccess = false
-    @Published private(set) var results = [SearchResult]()
+    @Published private(set) var resultCount = 0
+    private func publish(_ matches: [SearchResult]) {
+        guard matches != list.results else { return }
+        list.update(matches)
+        if resultCount != matches.count { resultCount = matches.count }
+    }
+
     @Published private(set) var hint = Hint.none
     @Published private(set) var status = Status.idle
     @Published private(set) var progress: ScanProgress?
@@ -21,14 +33,13 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var excluded = [String]()
     @Published private(set) var editingIndex = false
 
-    var displayed: [SearchResult] { order.isEmpty ? results : results.sorted(using: order) }
     var indexing: Bool { if case .indexing = status { return true }; return false }
     var canEdit: Bool { !indexing && !editingIndex && settingsLoaded }
     var resultText: String {
         switch hint {
         case .conflict: return "0 results — conflicting type filters"
         case .short: return "Type at least 3 characters to search"
-        case .none: return results.count == 1 ? "1 result" : "\(results.count) results"
+        case .none: return resultCount == 1 ? "1 result" : "\(resultCount) results"
         }
     }
 
@@ -42,7 +53,7 @@ final class SearchViewModel: ObservableObject {
     private var closing = false
     private var generation = 0
     private var rebuildPending = false
-    private var pending = [String: Bool]()
+    private var pending = [String: FileEvent]()
     private var buildTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var editTask: Task<Void, Never>?
@@ -58,10 +69,10 @@ final class SearchViewModel: ObservableObject {
         searchTask?.cancel()
         let query = SearchQuery(text)
         let filter = filters
-        hint = query.conflicts(with: filter.type) ? .conflict : (query.meetsMinimumLength ? .none : .short)
+        let nextHint: Hint = query.conflicts(with: filter.type) ? .conflict : (query.meetsMinimumLength ? .none : .short)
+        if hint != nextHint { hint = nextHint }
         guard hint == .none && !indexing && !closing else {
-            if !selection.isEmpty { selection.removeAll() }
-            if !results.isEmpty { results = [] }
+            publish([])
             return
         }
         searchTask = Task {
@@ -69,9 +80,8 @@ final class SearchViewModel: ObservableObject {
                 do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
             }
             let matches = await index.search(query, filters: filter, limit: Self.limit)
-            guard !Task.isCancelled, matches != results else { return }
-            if !selection.isEmpty { selection.formIntersection(matches.map(\.path)) }
-            results = matches
+            guard !Task.isCancelled else { return }
+            publish(matches)
         }
     }
 
@@ -144,8 +154,8 @@ final class SearchViewModel: ObservableObject {
                 case .rebuild:
                     self.rebuild()
                 case .changes(let events):
-                    for event in events {
-                        self.pending[event.path] = event.recursive || self.pending[event.path] == true
+                    for event in events where event.recursive || self.pending[event.path] == nil {
+                        self.pending[event.path] = event
                     }
                     self.drainEvents()
                 }
@@ -158,7 +168,7 @@ final class SearchViewModel: ObservableObject {
         let scanner = FileScanner(exclusions: activeRules)
         eventTask = Task {
             while !pending.isEmpty && !editingIndex {
-                let events = pending.map { FileEvent($0.key, recursive: $0.value) }
+                let events = Array(pending.values)
                 pending.removeAll()
                 do {
                     let changes = try await scanner.changes(for: events)
@@ -166,7 +176,7 @@ final class SearchViewModel: ObservableObject {
                     if await index.apply(changes) {
                         let total = await index.count
                         try Task.checkCancellation()
-                        indexed = total
+                        if indexed != total { indexed = total }
                         search()
                     }
                     try await index.checkpoint()
@@ -232,10 +242,8 @@ final class SearchViewModel: ObservableObject {
     func trash(_ paths: Set<String>) {
         edit { [self] in
             let outcome = await FileOperations.trash(Array(paths))
+            list.deselectMoved(outcome.moved)
             await index.apply(outcome.moved.map { .replace(path: $0, records: []) })
-            selection = selection.filter { item in
-                !outcome.moved.contains(where: { Paths.contains(item, in: $0) })
-            }
             indexed = await index.count
             search()
             if !outcome.errors.isEmpty {
@@ -243,10 +251,6 @@ final class SearchViewModel: ObservableObject {
             }
             try await index.checkpoint()
         }
-    }
-
-    func target(_ ids: Set<String>) -> String? {
-        displayed.first(where: { ids.contains($0.path) })?.path
     }
 
     func open(_ path: String) {

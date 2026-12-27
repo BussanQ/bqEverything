@@ -57,8 +57,8 @@ struct FileKind {
         self.color = color
     }
 
-    static func of(_ file: FileRecord) -> Self {
-        let ext = (file.name as NSString).pathExtension.lowercased()
+    static func of(_ file: FileRecord, name: String) -> Self {
+        let ext = (name as NSString).pathExtension.lowercased()
         if ext == "app" { return Self("Application", "app.fill", .indigo) }
         if file.isDirectory { return Self("Folder", "folder.fill", .blue) }
         switch ext {
@@ -87,7 +87,7 @@ struct FileKind {
 }
 
 extension FileRecord {
-    var kind: String { FileKind.of(self).label }
+    var kind: String { FileKind.of(self, name: name).label }
     var sizeKey: Int64 { size ?? -1 }
     var timeKey: Double { modified?.timeIntervalSince1970 ?? -.infinity }
 }

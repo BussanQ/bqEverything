@@ -14,6 +14,7 @@ public actor FileIndex {
     private var changes = 0
     private var lastSave = Date()
     private var revision: UInt64 = 0
+    private var recent: (plan: SearchPlan, limit: Int, base: [Candidate])?
 
     public init(snapshotURL: URL = AppPaths.snapshot) {
         self.snapshotURL = snapshotURL
@@ -23,6 +24,7 @@ public actor FileIndex {
 
     private func install(_ next: PackedTable) {
         revision &+= 1
+        recent = nil
         table = next
         invalid = IndexSet()
         overlay = [:]
@@ -82,6 +84,7 @@ public actor FileIndex {
     }
 
     private func update(_ record: FileRecord) {
+        if overlay[record.path] == record { return }
         if let row = table.row(Array(record.path.utf8)) { invalid.insert(row) }
         overlay[record.path] = record
         changes += 1
@@ -129,7 +132,20 @@ public actor FileIndex {
         guard limit > 0, !Task.isCancelled, !query.conflicts(with: filters.type) else { return [] }
         let plan = SearchPlan(query: query, filters: filters, permanent: exclusions.directories)
         let reader = IndexReader(table: table, invalid: invalid, overlay: overlay)
-        return await reader.search(plan, limit: limit)
+        let version = revision
+        // Between installs base rows can only disappear. If none of the last
+        // winners disappeared, new filesystem events only require an overlay scan.
+        var cached: [Candidate]?
+        if let recent, recent.limit == limit, recent.plan == plan,
+           !recent.base.contains(where: { invalid.contains($0.row) }) {
+            cached = recent.base
+        }
+        let found = await reader.search(plan, limit: limit, cached: cached)
+        guard !Task.isCancelled else { return [] }
+        if revision == version && limit <= 1_000 {
+            recent = (plan, limit, found.base)
+        }
+        return found.results
     }
 
     public func checkpoint(now: Date = Date()) async throws {

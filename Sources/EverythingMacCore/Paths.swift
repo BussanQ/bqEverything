@@ -127,7 +127,13 @@ public struct FileRecord: Sendable, Equatable, Identifiable {
     public let size: Int64?
     public let modified: Date?
     public var id: String { path }
-    public var name: String { path.split(separator: "/").last.map(String.init) ?? "/" }
+    public var name: String {
+        let bytes = path.utf8
+        guard let slash = bytes.lastIndex(of: 47) else { return path }
+        let start = bytes.index(after: slash)
+        if start == bytes.endIndex { return path.split(separator: "/").last.map(String.init) ?? "/" }
+        return String(decoding: bytes[start...], as: UTF8.self)
+    }
 
     public init(path: String, isDirectory: Bool = false, size: Int64? = nil, modified: Date? = nil) {
         self.path = path

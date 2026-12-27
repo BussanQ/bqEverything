@@ -11,21 +11,24 @@ public struct FileEvent: Equatable, Sendable {
     }
 
     public static func merged(_ events: [FileEvent]) -> [FileEvent] {
-        var flags = [String: Bool]()
+        var byPath = [String: FileEvent]()
+        var recursive = Set<String>()
         for event in events where !event.path.isEmpty {
-            flags[event.path] = event.recursive || flags[event.path] == true
+            if event.recursive { recursive.insert(event.path) }
+            if event.recursive || byPath[event.path] == nil { byPath[event.path] = event }
         }
-        var result = [FileEvent]()
-        for path in flags.keys.sorted() {
-            var parent = path[...]
-            var covered = false
-            while parent.count > 1, let slash = parent.lastIndex(of: "/") {
-                parent = slash == parent.startIndex ? "/" : parent[..<slash]
-                if flags[String(parent)] == true { covered = true; break }
+        let ordered = byPath.values.sorted { $0.path < $1.path }
+        // Most batches contain only single-file edits. No ancestor checks
+        // or repeated path normalization are needed for these.
+        guard !recursive.isEmpty else { return ordered }
+        return ordered.filter { event in
+            var parent = event.path[...]
+            while let slash = parent.lastIndex(of: "/"), slash != parent.startIndex {
+                parent = parent[..<slash]
+                if recursive.contains(String(parent)) { return false }
             }
-            if !covered { result.append(FileEvent(path, recursive: flags[path]!)) }
+            return event.path == "/" || !recursive.contains("/")
         }
-        return result
     }
 }
 

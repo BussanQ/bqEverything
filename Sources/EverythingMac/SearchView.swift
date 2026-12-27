@@ -62,36 +62,6 @@ struct SearchView: View {
         .onChange(of: showExcluded) { value in if !value { searching = true } }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium))
-                .foregroundStyle(Theme.accent)
-            TextField("Search files and folders", text: $model.text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .focused($searching)
-                .onExitCommand { model.text = "" }
-            if !model.text.isEmpty {
-                Button {
-                    model.text = ""
-                    searching = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 13)
-        .frame(height: 40)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(Theme.accent.opacity(searching ? 0.78 : 0.18), lineWidth: searching ? 1.5 : 1)
-        }
-        .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
-    }
-
     private var permissionNotice: some View {
         HStack(spacing: 8) {
             Image(systemName: "lock.shield").foregroundStyle(.orange)
@@ -106,54 +76,12 @@ struct SearchView: View {
     }
 
     private var resultsTable: some View {
-        Table(model.displayed, selection: $model.selection, sortOrder: $model.order) {
-            TableColumn("Name", value: \.name) { file in
-                let type = FileKind.of(file)
-                HStack(spacing: 7) {
-                    Image(systemName: type.symbol)
-                        .foregroundStyle(type.color)
-                        .frame(width: 18)
-                    Text(file.name).lineLimit(1).truncationMode(.middle)
-                }
-                .padding(.vertical, 4)
-                .help(file.name)
-            }
-            .width(min: 150, ideal: 245)
-            TableColumn("Path", value: \.path) { file in
-                Text(file.path).lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(.secondary).help(file.path)
-            }
-            .width(min: 200, ideal: 390)
-            TableColumn("Kind", value: \.kind) { file in
-                Text(file.kind).lineLimit(1)
-            }
-            .width(min: 80, ideal: 105, max: 175)
-            TableColumn("Size", value: \.sizeKey) { file in
-                Text(file.size.map { Theme.bytes.string(fromByteCount: $0) } ?? "—")
-                    .monospacedDigit().lineLimit(1)
-            }
-            .width(min: 78, ideal: 90, max: 140)
-            TableColumn("Modified", value: \.timeKey) { file in
-                Text(file.modified.map { Theme.timestamp.string(from: $0) } ?? "")
-                    .monospacedDigit().lineLimit(1)
-            }
-            .width(min: 135, ideal: 160, max: 220)
-        }
-        .tableStyle(.inset(alternatesRowBackgrounds: true))
-        .contextMenu(forSelectionType: String.self) { ids in
-            if let path = model.target(ids) {
-                Button("Open") { model.open(path) }
-                Button("Reveal in Finder") { model.reveal(path) }
-                Button("Copy Path") { model.copy(path) }
-                Divider()
-                Button("Move to Trash", role: .destructive) { model.trash(ids) }
-                    .disabled(!model.canEdit)
-            }
-        } primaryAction: { ids in
-            if let path = model.target(ids) { model.open(path) }
+        GeometryReader { bounds in
+            TableHost(model: model, empty: model.resultCount == 0, canEdit: model.canEdit)
+                .frame(width: bounds.size.width, height: bounds.size.height)
         }
         .overlay {
-            if model.results.isEmpty {
+            if model.resultCount == 0 {
                 VStack(spacing: 12) {
                     if model.indexing {
                         ProgressView().controlSize(.regular)
@@ -193,5 +121,80 @@ struct SearchView: View {
         }
         .font(.callout).monospacedDigit()
         .padding(.horizontal, 19).frame(height: 36)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Theme.accent)
+            QueryField(text: $model.text)
+                .focused($searching)
+                .frame(maxWidth: .infinity)
+            if model.hasText {
+                Button {
+                    model.text = ""
+                    searching = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 13)
+        .frame(height: 40)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11)
+                .strokeBorder(Theme.accent.opacity(searching ? 0.78 : 0.18), lineWidth: searching ? 1.5 : 1)
+        }
+        .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
+    }
+}
+
+// AppKit owns the field editor, marked text and cursor while the user types.
+private struct QueryField: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.delegate = context.coordinator
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.placeholderString = "Search files and folders"
+        field.font = .systemFont(ofSize: 15)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextField, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 200, height: nsView.intrinsicContentSize.height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        let text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField {
+                text.wrappedValue = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard command == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            textView.string = ""
+            text.wrappedValue = ""
+            return true
+        }
     }
 }

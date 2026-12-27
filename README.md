@@ -43,6 +43,12 @@ codesign --verify --strict --verbose=2 .build/app/EverythingMac.app
 
 搜索框自动聚焦。输入后等待 80 毫秒再查内存。空查询按当前筛选显示排名最高的条目。结果先按完整名称、名称前缀、其余命中排序，同级目录优先，再比较路径的 UTF-8 长度。界面最多返回 100 条，点击表头只对这批结果重新排序。底栏显示的是本次返回数。
 
+Path 列优先使用可用宽度，路径最多显示两行。两行仍放不下时，中间用省略号代替，保留开头和文件名末尾。悬停可查看完整路径，右键 Copy Path 复制的也是完整路径。
+
+内存中相邻的同目录条目共享父路径。文件名按连续三个 UTF-8 字节建立位图，每次可筛选 64 条，再用原始字节确认命中。目录筛选通过二分查找限定扫描范围。文件变更后，如果上次命中的基础条目仍然有效，同一查询只需重新检查增量记录。内存结构在加载时生成，现有 EMIDX v1 快照可直接使用。
+
+普通子串匹配会同时检查八个候选起点的首尾字节，再逐字节验证可能命中的位置和单词边界。AppKit 负责文本输入，SwiftUI Table 按窗口可用空间布局。结果刷新时复用单元格，按文件路径保留多选。输入过短或没有匹配时会隐藏表格并清空选择，保留至多一页单元格供下一次搜索复用。
+
 | 示例 | 匹配范围 |
 | --- | --- |
 | budget | 名称包含 budget，包括扩展名。不会因上级目录叫 Budget 就命中 Plan.pdf |
@@ -88,6 +94,7 @@ test -d "$(xcode-select --print-path)/Platforms/MacOSX.platform/Developer/Librar
 
 ```sh
 swift test --filter SearchTests
+swift test --filter AcceleratedSearchTests
 swift test --filter IndexTests
 swift test --filter RankingTests
 swift test --filter FileSystemTests
@@ -104,3 +111,24 @@ swift test --filter FileSystemTests
 5. 仅对临时样本验证双击、Finder 定位、复制路径、父子多选移到废纸篓和无权限时的错误提示。分别检查深浅外观和“减少动态效果”。
 
 构建产物和个人索引已列入 .gitignore。
+
+## 搜索性能复测
+
+在项目根目录执行以下命令。生成数据和测量搜索使用两个独立进程，避免构造测试路径时的临时内存影响搜索测量。
+
+```sh
+mkdir -p .build/search-benchmark
+swiftc -parse-as-library -O -whole-module-optimization \
+  Sources/EverythingMacCore/*.swift Scripts/benchmark-search.swift \
+  -o .build/search-benchmark/measure
+.build/search-benchmark/measure --prepare
+.build/search-benchmark/measure
+```
+
+脚本在 `.build/search-benchmark` 下生成 100 万条合成路径的独立快照，不读取个人索引。先查基础索引，再更新 2,000 条记录并重复测量。每组轮换 12 种查询，每次最多返回 100 条。预热一次后取 7 轮的中位数。每组的 `suite` 行给出整轮耗时和进程 CPU 时间，单位为毫秒。RSS 和峰值内存单位为 MiB。测量范围是搜索核心，不含界面的输入防抖和表格渲染。合成查询结果会写入同目录的 `results.txt`，便于对比版本。
+
+### 整个应用的复测方法
+
+1. 使用发布包，保留文件监听与默认上限。加载完成后先测 30 秒空查询，再保留 `library` 的结果测 120 秒。
+2. 在搜索框里用 ⌘A 替换上一个词，逐字输入 `search`、`report`、`readme`、`folder`、`script`、`source`、`system`、`config`、`helper`、`change`。每键按住 220 毫秒。记录各词从全选到最后一次松键的时间，单独核对结果，不将组间等待或自动化读取列表的时间计入搜索。
+3. 清空输入，等默认结果恢复，再测 30 秒。每 100 毫秒读取一次进程累计用户态和内核态 CPU 时间、Physical Footprint 和 RSS。以单核 100% 计算各段 CPU 时间增量之和占采样时长之和的比例。CPU 峰值取各段内约 1 秒滑动窗口的最大值。两种内存口径分别统计，不相加。记录实时索引条数，文件变更会引起波动。
